@@ -7,7 +7,13 @@
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; background: #000; color: #fff; font-family: system-ui, sans-serif; overflow: hidden; }
-  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  .controls { display: flex; gap: 10px; align-items: center; width: 100%; max-width: 600px; }
+  #lens {
+    padding: 8px 14px; border-radius: 20px; border: none; font-size: 15px;
+    background: rgba(255,255,255,.2); color: #fff; cursor: pointer; white-space: nowrap;
+  }
+  #zoom { flex: 1; display: none; }
   .bottom {
     position: fixed; left: 0; right: 0; bottom: 0;
     padding: 12px 12px calc(16px + env(safe-area-inset-bottom));
@@ -41,6 +47,10 @@
 
 <div class="bottom">
   <div id="status"></div>
+  <div class="controls">
+    <button id="lens">تبديل العدسة</button>
+    <input id="zoom" type="range" step="0.1" />
+  </div>
   <input id="question" placeholder="سؤالك (اختياري)" />
   <button id="shot" aria-label="صوّر وأرسل"></button>
 </div>
@@ -55,12 +65,74 @@
   const answerBox = document.getElementById("answer");
   const answerText = document.getElementById("answerText");
 
-  // تشغيل الكاميرا الخلفية
-  navigator.mediaDevices.getUserMedia({
-    video: { facingMode: "environment", width: { ideal: 1920 }, height: { ideal: 1080 } },
-    audio: false
-  }).then(stream => { video.srcObject = stream; })
-    .catch(() => { statusEl.textContent = "ما قدرت أفتح الكاميرا، تأكد إنك سمحت لها"; });
+  const lensBtn = document.getElementById("lens");
+  const zoomEl = document.getElementById("zoom");
+  let stream = null;
+  let backCams = [];
+  let camIndex = 0;
+
+  async function startCamera(deviceId) {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    const video_c = deviceId
+      ? { deviceId: { exact: deviceId } }
+      : { facingMode: "environment" };
+    video_c.width = { ideal: 3840 };
+    video_c.height = { ideal: 2160 };
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: video_c, audio: false });
+      video.srcObject = stream;
+      setupZoom();
+    } catch (e) {
+      statusEl.textContent = "ما قدرت أفتح الكاميرا، تأكد إنك سمحت لها";
+    }
+  }
+
+  // شريط التكبير والتصغير (يظهر بس إذا الجوال يدعمه)
+  function setupZoom() {
+    const track = stream.getVideoTracks()[0];
+    const caps = track.getCapabilities ? track.getCapabilities() : {};
+    if (!caps.zoom) { zoomEl.style.display = "none"; return; }
+    zoomEl.min = caps.zoom.min;
+    zoomEl.max = caps.zoom.max;
+    zoomEl.step = caps.zoom.step || 0.1;
+    zoomEl.value = caps.zoom.min; // أوسع شي
+    track.applyConstraints({ advanced: [{ zoom: caps.zoom.min }] }).catch(() => {});
+    zoomEl.style.display = "block";
+  }
+  zoomEl.oninput = () => {
+    const track = stream.getVideoTracks()[0];
+    track.applyConstraints({ advanced: [{ zoom: Number(zoomEl.value) }] }).catch(() => {});
+  };
+
+  // جمع العدسات الخلفية
+  async function loadBackCams() {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const cams = devices.filter(d => d.kind === "videoinput");
+    backCams = cams.filter(d => !/front|أمام|user|facetime/i.test(d.label));
+    if (backCams.length === 0) backCams = cams;
+    lensBtn.style.display = backCams.length > 1 ? "block" : "none";
+  }
+
+  // نبحث عن العدسة الواسعة (Ultra Wide أول، بعدها أي Wide)
+  function findWide() {
+    return backCams.find(d => /ultra|واسع جد|0\.5/i.test(d.label))
+        || backCams.find(d => /wide|واسع/i.test(d.label) && !/dual|triple/i.test(d.label));
+  }
+
+  lensBtn.onclick = async () => {
+    if (backCams.length < 2) return;
+    camIndex = (camIndex + 1) % backCams.length;
+    await startCamera(backCams[camIndex].deviceId);
+    statusEl.textContent = backCams[camIndex].label || ("عدسة " + (camIndex + 1));
+    setTimeout(() => { statusEl.textContent = ""; }, 2000);
+  };
+
+  (async () => {
+    await startCamera();          // نفتح الكاميرا أول عشان تطلع أسماء العدسات
+    await loadBackCams();
+    const wide = findWide();
+    if (wide) { camIndex = backCams.indexOf(wide); await startCamera(wide.deviceId); }
+  })();
 
   document.getElementById("close").onclick = () => { answerBox.style.display = "none"; };
 
