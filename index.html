@@ -8,18 +8,18 @@
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; background: #000; color: #fff; font-family: system-ui, sans-serif; overflow: hidden; }
   video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; }
-  .controls { display: flex; gap: 10px; align-items: center; width: 100%; max-width: 600px; }
-  #lens {
-    padding: 8px 14px; border-radius: 20px; border: none; font-size: 15px;
-    background: rgba(255,255,255,.2); color: #fff; cursor: pointer; white-space: nowrap;
-  }
-  #zoom { flex: 1; display: none; }
   .bottom {
     position: fixed; left: 0; right: 0; bottom: 0;
     padding: 12px 12px calc(16px + env(safe-area-inset-bottom));
     background: linear-gradient(transparent, rgba(0,0,0,.85));
     display: flex; flex-direction: column; gap: 10px; align-items: center;
   }
+  .controls { display: flex; gap: 10px; align-items: center; width: 100%; max-width: 600px; }
+  .pill {
+    padding: 8px 14px; border-radius: 20px; border: none; font-size: 15px;
+    background: rgba(255,255,255,.2); color: #fff; cursor: pointer; white-space: nowrap;
+  }
+  #zoom { flex: 1; display: none; }
   #question {
     width: 100%; max-width: 600px; padding: 10px 14px; border-radius: 12px; border: none;
     font-size: 16px; background: rgba(255,255,255,.15); color: #fff;
@@ -38,6 +38,12 @@
   }
   #close { float: left; background: none; border: none; color: #aaa; font-size: 22px; cursor: pointer; }
   #status { font-size: 14px; color: #ddd; min-height: 18px; }
+  #keyBox {
+    position: fixed; inset: 0; background: #000; display: none;
+    flex-direction: column; gap: 12px; justify-content: center; padding: 24px;
+  }
+  #keyBox input { padding: 12px; border-radius: 10px; border: none; font-size: 16px; direction: ltr; }
+  #keyBox button { padding: 12px; border-radius: 10px; border: none; font-size: 16px; background: #fff; color: #000; }
 </style>
 </head>
 <body>
@@ -48,38 +54,53 @@
 <div class="bottom">
   <div id="status"></div>
   <div class="controls">
-    <button id="lens">تبديل العدسة</button>
+    <button id="lens" class="pill">تبديل العدسة</button>
     <input id="zoom" type="range" step="0.1" />
+    <button id="keyBtn" class="pill">🔑</button>
   </div>
   <input id="question" placeholder="سؤالك (اختياري)" />
   <button id="shot" aria-label="صوّر وأرسل"></button>
 </div>
 
+<div id="keyBox">
+  <div>الصق مفتاح Gemini API (ينحفظ في جوالك بس):</div>
+  <input id="keyInput" type="password" placeholder="API key" />
+  <button id="keySave">حفظ</button>
+</div>
+
 <script>
-  // رابط الـ Apps Script
-  const SCRIPT_URL = "https://script.google.com/macros/s/AKfycbx49rZaLcPid-PFPzfVpBQhISfaRsnen3THSwLqdEdwK380vX1wGKIfmuPjbdHBAOGv/exec";
+  // الموديلات بالترتيب: Flash-Lite أول لأنه الأسرع
+  const MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"];
+  // التعليمات الثابتة لما ما تكتب سؤال
+  const DEFAULT_PROMPT = "جاوب بالعربي وباختصار على اللي في الصورة.";
 
-  const video = document.getElementById("cam");
-  const shot = document.getElementById("shot");
-  const statusEl = document.getElementById("status");
-  const answerBox = document.getElementById("answer");
-  const answerText = document.getElementById("answerText");
+  const $ = id => document.getElementById(id);
+  const video = $("cam"), shot = $("shot"), statusEl = $("status");
+  const answerBox = $("answer"), answerText = $("answerText");
+  const lensBtn = $("lens"), zoomEl = $("zoom");
 
-  const lensBtn = document.getElementById("lens");
-  const zoomEl = document.getElementById("zoom");
-  let stream = null;
-  let backCams = [];
-  let camIndex = 0;
+  // ===== المفتاح (محفوظ في الجوال) =====
+  function getKey() { try { return localStorage.getItem("gemini_key") || ""; } catch (e) { return window._key || ""; } }
+  function setKey(k) { try { localStorage.setItem("gemini_key", k); } catch (e) { window._key = k; } }
+  function showKeyBox() { $("keyInput").value = getKey(); $("keyBox").style.display = "flex"; }
+  $("keyBtn").onclick = showKeyBox;
+  $("keySave").onclick = () => {
+    const k = $("keyInput").value.trim();
+    if (!k) return;
+    setKey(k);
+    $("keyBox").style.display = "none";
+  };
+  if (!getKey()) showKeyBox();
+
+  // ===== الكاميرا =====
+  let stream = null, backCams = [], camIndex = 0;
 
   async function startCamera(deviceId) {
     if (stream) stream.getTracks().forEach(t => t.stop());
-    const video_c = deviceId
-      ? { deviceId: { exact: deviceId } }
-      : { facingMode: "environment" };
-    video_c.width = { ideal: 3840 };
-    video_c.height = { ideal: 2160 };
+    const c = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: "environment" };
+    c.width = { ideal: 3840 }; c.height = { ideal: 2160 };
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ video: video_c, audio: false });
+      stream = await navigator.mediaDevices.getUserMedia({ video: c, audio: false });
       video.srcObject = stream;
       setupZoom();
     } catch (e) {
@@ -87,38 +108,29 @@
     }
   }
 
-  // شريط التكبير والتصغير (يظهر بس إذا الجوال يدعمه)
   function setupZoom() {
     const track = stream.getVideoTracks()[0];
     const caps = track.getCapabilities ? track.getCapabilities() : {};
     if (!caps.zoom) { zoomEl.style.display = "none"; return; }
-    zoomEl.min = caps.zoom.min;
-    zoomEl.max = caps.zoom.max;
-    zoomEl.step = caps.zoom.step || 0.1;
-    zoomEl.value = caps.zoom.min; // أوسع شي
+    zoomEl.min = caps.zoom.min; zoomEl.max = caps.zoom.max;
+    zoomEl.step = caps.zoom.step || 0.1; zoomEl.value = caps.zoom.min;
     track.applyConstraints({ advanced: [{ zoom: caps.zoom.min }] }).catch(() => {});
     zoomEl.style.display = "block";
   }
   zoomEl.oninput = () => {
-    const track = stream.getVideoTracks()[0];
-    track.applyConstraints({ advanced: [{ zoom: Number(zoomEl.value) }] }).catch(() => {});
+    stream.getVideoTracks()[0].applyConstraints({ advanced: [{ zoom: Number(zoomEl.value) }] }).catch(() => {});
   };
 
-  // جمع العدسات الخلفية
   async function loadBackCams() {
-    const devices = await navigator.mediaDevices.enumerateDevices();
-    const cams = devices.filter(d => d.kind === "videoinput");
+    const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
     backCams = cams.filter(d => !/front|أمام|user|facetime/i.test(d.label));
     if (backCams.length === 0) backCams = cams;
     lensBtn.style.display = backCams.length > 1 ? "block" : "none";
   }
-
-  // نبحث عن العدسة الواسعة (Ultra Wide أول، بعدها أي Wide)
   function findWide() {
-    return backCams.find(d => /ultra|واسع جد|0\.5/i.test(d.label))
+    return backCams.find(d => /ultra|0\.5/i.test(d.label))
         || backCams.find(d => /wide|واسع/i.test(d.label) && !/dual|triple/i.test(d.label));
   }
-
   lensBtn.onclick = async () => {
     if (backCams.length < 2) return;
     camIndex = (camIndex + 1) % backCams.length;
@@ -126,43 +138,106 @@
     statusEl.textContent = backCams[camIndex].label || ("عدسة " + (camIndex + 1));
     setTimeout(() => { statusEl.textContent = ""; }, 2000);
   };
-
   (async () => {
-    await startCamera();          // نفتح الكاميرا أول عشان تطلع أسماء العدسات
+    await startCamera();
     await loadBackCams();
     const wide = findWide();
     if (wide) { camIndex = backCams.indexOf(wide); await startCamera(wide.deviceId); }
   })();
 
-  document.getElementById("close").onclick = () => { answerBox.style.display = "none"; };
+  $("close").onclick = () => { answerBox.style.display = "none"; };
+
+  // ===== الإرسال لـ Gemini مباشرة مع عرض الجواب وهو ينكتب =====
+  async function streamFrom(model, body, onText) {
+    const res = await fetch(
+      "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":streamGenerateContent?alt=sse",
+      { method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": getKey() }, body: JSON.stringify(body) }
+    );
+    if (!res.ok) {
+      let msg = res.status + "";
+      try { msg = (await res.json()).error.message; } catch (e) {}
+      throw new Error(msg);
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "", got = false;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        try {
+          const j = JSON.parse(line.slice(5));
+          const parts = (j.candidates && j.candidates[0].content && j.candidates[0].content.parts) || [];
+          for (const p of parts) if (p.text && !p.thought) { onText(p.text); got = true; }
+        } catch (e) {}
+      }
+    }
+    if (!got) throw new Error("رد فاضي");
+  }
 
   shot.onclick = async () => {
     if (!video.videoWidth) return;
+    if (!getKey()) { showKeyBox(); return; }
 
-    // تصغير الصورة عشان تنرسل بسرعة
-    const max = 1280;
+    const max = 1024;
     const scale = Math.min(1, max / Math.max(video.videoWidth, video.videoHeight));
     const canvas = document.createElement("canvas");
     canvas.width = video.videoWidth * scale;
     canvas.height = video.videoHeight * scale;
     canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
-    const base64 = canvas.toDataURL("image/jpeg", 0.85).split(",")[1];
+    const base64 = canvas.toDataURL("image/jpeg", 0.75).split(",")[1];
+
+    const q = $("question").value.trim();
+    const body = {
+      contents: [{ parts: [{ text: q || DEFAULT_PROMPT }, { inline_data: { mime_type: "image/jpeg", data: base64 } }] }],
+      generationConfig: { thinkingConfig: { thinkingLevel: "low" } }
+    };
 
     shot.disabled = true;
-    statusEl.textContent = "جاري الإرسال...";
+    answerText.textContent = "";
+    const t0 = Date.now();
+    let first = 0;
+    const timer = setInterval(() => {
+      if (!first) statusEl.textContent = "جاري الإرسال... " + ((Date.now() - t0) / 1000).toFixed(0) + " ث";
+    }, 250);
+    const onText = t => {
+      if (!first) { first = Date.now(); answerBox.style.display = "block"; }
+      answerText.textContent += t;
+    };
 
-    try {
-      const res = await fetch(SCRIPT_URL, {
-        method: "POST",
-        headers: { "Content-Type": "text/plain;charset=utf-8" },
-        body: JSON.stringify({ image: base64, question: document.getElementById("question").value })
-      });
-      const data = await res.json();
-      answerText.textContent = data.answer || data.error || "ما وصل رد";
+    let ok = false, lastErr = "";
+    // نجرب كل موديل، وإذا كلهم زحمة نعيد مرة ثانية
+    for (let round = 0; round < 2 && !ok; round++) {
+      for (const model of MODELS) {
+        try {
+          await streamFrom(model, body, onText);
+          ok = true; break;
+        } catch (e) {
+          lastErr = e.message;
+          if (first) { ok = true; break; } // بدأ الجواب، لا نعيد
+          // لو المشكلة في إعداد التفكير نجرب بدونه
+          if (/thinking/i.test(lastErr) && body.generationConfig) {
+            delete body.generationConfig;
+            try { await streamFrom(model, body, onText); ok = true; break; } catch (e2) { lastErr = e2.message; }
+          }
+          if (/API key|API_KEY|permission/i.test(lastErr)) { round = 2; break; } // مشكلة مفتاح، ما فيه داعي نعيد
+        }
+      }
+      if (!ok && round === 0) await new Promise(r => setTimeout(r, 1000));
+    }
+
+    clearInterval(timer);
+    if (ok) {
+      statusEl.textContent = "أول كلمة بعد " + ((first - t0) / 1000).toFixed(1) + " ث، والجواب كامل بعد " + ((Date.now() - t0) / 1000).toFixed(1) + " ث";
+    } else {
+      answerText.textContent = "ما قدرت أوصل لـ Gemini: " + lastErr;
       answerBox.style.display = "block";
       statusEl.textContent = "";
-    } catch (e) {
-      statusEl.textContent = "صار خطأ في الإرسال";
+      if (/API key|API_KEY/i.test(lastErr)) showKeyBox();
     }
     shot.disabled = false;
   };
