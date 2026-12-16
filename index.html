@@ -214,6 +214,8 @@
 
   shot.onclick = () => {
     if (!video.videoWidth || busy) return;
+    // نسجل المنظر عشان التلقائي ما يرسله مرة ثانية
+    if (autoOn) { sentFrame = tinyFrame(); prevFrame = sentFrame; }
     sendImage(grabFrame());
   };
 
